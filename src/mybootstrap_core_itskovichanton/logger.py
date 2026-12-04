@@ -293,6 +293,11 @@ class SessionWithStats(requests.Session):
                 req_headers["User-Agent"] = "mbulak:" + self.name
         req_headers["X-Request-ID"] = generate_uid()
         kwargs["headers"] = req_headers
+        # requests ignores Session.timeout. Callers set it and expect every
+        # request to stop; otherwise a dead host blocks the session lock for
+        # the kernel connect timeout.
+        if kwargs.get("timeout") is None and getattr(self, "timeout", None) is not None:
+            kwargs["timeout"] = self.timeout
 
         _extra = {k[_extra_log_prefix_len:]: to_dict_deep(v) for k, v in kwargs.items() if
                   k.startswith(_extra_log_prefix)}
@@ -300,7 +305,10 @@ class SessionWithStats(requests.Session):
             kwargs.pop(_extra_log_prefix + key, None)
 
         try:
-            response = super().request(method, url, *args, **kwargs)
+            # requests.Session is not safe for concurrent calls. Actions now run
+            # on worker threads, so one session must be used by one thread at a time.
+            with self._lock:
+                response = super().request(method, url, *args, **kwargs)
             return response
         except Exception as e:
             exc = e
