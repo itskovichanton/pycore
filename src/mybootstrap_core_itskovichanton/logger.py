@@ -49,6 +49,7 @@ class RequestStats:
     last_err_response: str = None
     response_statuses: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     last_err: str = None
+    logger_name: str = None
 
     @property
     def avg_time(self):
@@ -59,8 +60,11 @@ class RequestStats:
         return max(self.times) if self.times else 0.0
 
     def summary(self):
+        """Сводка по route. ``idle_ms`` — сколько мс в логгер этого route не добавлялась ни одна строка."""
+        emitted = _logger_emit_at.get(self.logger_name) if self.logger_name else None
         return {
             "ago_sec": (time.perf_counter() - self.last_time) if self.last_time else None,
+            "idle_ms": int((time.perf_counter() - emitted) * 1000) if emitted else None,
             "connection_problem_actual": self.connection_problem_actual,
             "err_response_problem_actual": self.err_response_problem_actual,
             "last_err_response": self.last_err_response,
@@ -141,6 +145,23 @@ class SimpleJsonFormatter(jsonlogger.JsonFormatter):
 
 
 logger_service: LoggerService
+
+# Монотонное время последней строки, попавшей в логгер (имя → perf_counter).
+_logger_emit_at: dict[str, float] = {}
+
+
+class _RememberEmit(logging.Filter):
+    """Запоминает момент, когда в логгер реально добавилась запись."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        _logger_emit_at[record.name] = time.perf_counter()
+        return True
+
+
+def _watch_emits(logger: Logger) -> Logger:
+    if not any(isinstance(f, _RememberEmit) for f in logger.filters):
+        logger.addFilter(_RememberEmit())
+    return logger
 
 
 class LogCompressor(Protocol):
@@ -347,6 +368,7 @@ class SessionWithStats(requests.Session):
                     st.last_err = str(exc)
                 if response is not None:
                     st.response_statuses[str(response.status_code)] += 1
+                st.logger_name = self._logger.name
 
             # Логирование
             extra = {
@@ -398,7 +420,7 @@ class LoggerServiceImpl(LoggerService):
 
         # Добавление обработчика в логгер
         logger.addHandler(file_handler)
-        return logger
+        return _watch_emits(logger)
 
     def get_graylog_logger(self, name: str) -> Logger:
         r = logging.getLogger(name)
@@ -418,7 +440,7 @@ class LoggerServiceImpl(LoggerService):
         # r.addHandler(graylog_handler)
         r.addFilter(ContextFilter())
         r.inited = True
-        return r
+        return _watch_emits(r)
 
     @singleton
     def get_logged_session(self, logger_name="outgoing-requests", url=None, route=None,
@@ -459,8 +481,7 @@ class LoggerServiceImpl(LoggerService):
         r.addHandler(log_handler)
 
         r.inited = True
-
-        return r
+        return _watch_emits(r)
 
 
 def lg(logger, desc=None, action=None, alert=False):
