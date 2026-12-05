@@ -84,6 +84,10 @@ class LoggerService(Protocol):
     def get_session_stats(self):
         ...
 
+    def get_logger_idle(self) -> dict[str, int | None]:
+        """Имя логгера → мс с последней строки. ``None``, если строк ещё не было."""
+        ...
+
     def get_simple_file_logger(self, name) -> Logger:
         ...
 
@@ -148,6 +152,8 @@ logger_service: LoggerService
 
 # Монотонное время последней строки, попавшей в логгер (имя → perf_counter).
 _logger_emit_at: dict[str, float] = {}
+# Логгеры, выданные LoggerService. Попадают в сводку простоя даже до первой строки.
+_registered_loggers: set[str] = set()
 
 
 class _RememberEmit(logging.Filter):
@@ -159,9 +165,20 @@ class _RememberEmit(logging.Filter):
 
 
 def _watch_emits(logger: Logger) -> Logger:
+    _registered_loggers.add(logger.name)
     if not any(isinstance(f, _RememberEmit) for f in logger.filters):
         logger.addFilter(_RememberEmit())
     return logger
+
+
+def logger_idle_ms() -> dict[str, int | None]:
+    """Простой всех зарегистрированных логгеров, мс с последней строки."""
+    now = time.perf_counter()
+    idle: dict[str, int | None] = {}
+    for name in sorted(_registered_loggers):
+        emitted = _logger_emit_at.get(name)
+        idle[name] = None if emitted is None else int((now - emitted) * 1000)
+    return idle
 
 
 class LogCompressor(Protocol):
@@ -403,6 +420,10 @@ class LoggerServiceImpl(LoggerService):
 
     def get_session_stats(self):
         return {name: stats.stats for name, stats in self._sessions.items()}
+
+    def get_logger_idle(self) -> dict[str, int | None]:
+        """Имя логгера → мс с последней строки. ``None``, если строк ещё не было."""
+        return logger_idle_ms()
 
     def get_simple_file_logger(self, name) -> Logger:
         logger = logging.getLogger(name)
