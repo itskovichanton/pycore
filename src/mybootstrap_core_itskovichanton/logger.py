@@ -4,17 +4,17 @@
 
 ``LoggerService`` — bean; глобальный ``logger_service`` заполняется из ``di.injector()``.
 """
-import codecs
 import functools
-import glob
+import gzip
 import logging
 import logging.handlers
 import os
+import re
+import shutil
 import threading
 import time
 import traceback
 import uuid
-import zipfile
 from collections import deque, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -32,6 +32,7 @@ from urllib3 import Retry
 
 from src.mybootstrap_core_itskovichanton import alerts
 from src.mybootstrap_core_itskovichanton.alerts import Alert
+from src.mybootstrap_core_itskovichanton.events import event_bus
 from src.mybootstrap_core_itskovichanton.structures import CaseInsensitiveDict
 from src.mybootstrap_core_itskovichanton.utils import trim_string, to_dict_deep, singleton, generate_uid, \
     UrlCheckResult, check_url_availability_by_url, is_listable
@@ -193,62 +194,220 @@ class LogCompressor(Protocol):
         ...
 
 
+# Подписчик: ``def on_archived(event: LogFileArchived)``.
+# Шина вызывается под замком логгера — из обработчика нельзя писать в тот же лог.
+EVENT_LOG_FILE_ARCHIVED = "log-file-archived"
+
+# Имя ротированного txt после базового файла: дата закрытых суток и, если имя занято, время.
+_ROTATED_SUFFIX = re.compile(r"^\d{4}-\d{2}-\d{2}(_\d{2}-\d{2}-\d{2}(-\d+)?)?$")
+
+
+@dataclass(frozen=True)
+class LogFileArchived:
+    """Готовый gzip-архив одного ротированного лога. ``source`` к этому моменту уже удалён."""
+
+    logger: str | None
+    source: str
+    archive: str
+    label: str
+
+
+def _gzip_intact(path: str) -> bool:
+    """Файл читается как gzip до конца (CRC). Пустой и битый — нет."""
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            return False
+        with gzip.open(path, "rb") as handle:
+            while handle.read(1024 * 1024):
+                pass
+        return True
+    except Exception:
+        return False
+
+
 class TimedCompressedRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
+    """Ротация в локальную полночь: txt переименовывается, пакуется в gzip, удаляется только после целого архива.
+
+    Уже лежащие ``.gz`` не удаляются и не перезаписываются. ``when`` / ``interval`` / ``backup_count`` /
+    ``archive_type`` в аргументах игнорируются — старые вызовы их ещё передают.
+    """
 
     def __init__(self, filename, when='midnight', interval=1, backup_count=0, encoding=None, delay=False, utc=False,
-                 at_time=None, errors=None, log_compressor: LogCompressor = None, name=None, archive_type="rar"):
-        super().__init__(filename, when, interval, backup_count, encoding, delay, utc, at_time, errors)
+                 at_time=None, errors=None, log_compressor: LogCompressor = None, name=None, archive_type="gz"):
+        super().__init__(
+            filename, when='midnight', interval=1, backupCount=0,
+            encoding=encoding, delay=delay, utc=utc, atTime=at_time, errors=errors,
+        )
         self.log_compressor = log_compressor
         self.name = name
-        self.archive_type = archive_type
+        self._recovered = False
+
+    def emit(self, record):
+        # Недокатанные ротации прошлого запуска — на первой записи, не на полуночи.
+        if not self._recovered:
+            self._recovered = True
+            self.acquire()
+            try:
+                self._archive_pending_rotations()
+            except Exception:
+                traceback.print_exc()
+            finally:
+                self.release()
+        super().emit(record)
 
     def doRollover(self):
         now = int(time.time())
-
         if self.stream:
             self.stream.close()
+            self.stream = None
 
-        # get the time that this sequence started at and make it a TimeTuple
-        t = self.rolloverAt - self.interval
-        time_tuple = time.localtime(t)
-        dfn = self.baseFilename + "." + time.strftime(self.suffix, time_tuple)
-        if os.path.exists(dfn):
-            os.remove(dfn)
-        os.rename(self.baseFilename, dfn)
+        try:
+            self._archive_pending_rotations()
+            if os.path.isfile(self.baseFilename) and os.path.getsize(self.baseFilename) > 0:
+                rotated = self._unique_rotated_path(now)
+                os.rename(self.baseFilename, rotated)
+                archived = self._gzip_and_release(rotated)
+                if archived:
+                    self._emit_archived(rotated, archived)
+        except Exception:
+            # Живой файл уже мог быть переименован. Его не удаляем: дожмёт следующий запуск.
+            traceback.print_exc()
+        finally:
+            if not self.delay:
+                self.stream = self._open()
+            self._schedule_next(now)
 
-        if self.backupCount > 0:
-            # delete old log files
-            # self.baseFilename is already absolute
-            # . after baseFilename assumes it's an archive.
-            s = glob.glob(f"{glob.escape(self.baseFilename)}.*")
-            s.sort()
-            while len(s) > self.backupCount:
-                os.remove(s.pop(0))
+    def _schedule_next(self, now: int):
+        dst_now = time.localtime(now)[-1]
+        new_rollover_at = self.computeRollover(now)
+        while new_rollover_at <= now:
+            new_rollover_at += self.interval
+        if self.when == 'MIDNIGHT' and not self.utc:
+            dst_at = time.localtime(new_rollover_at)[-1]
+            if dst_now != dst_at:
+                new_rollover_at += -3600 if not dst_now else 3600
+        self.rolloverAt = new_rollover_at
 
-        # print "%s -> %s" % (self.baseFilename, dfn)
-        # if self.log_compressor:
-        #     dfn = self.log_compressor.compress(log_type=self.name, file=dfn)
+    def _period_label(self, now: int) -> str:
+        """Локальная дата суток, которые только что закрылись, а не «сейчас» и не interval назад."""
+        stamp_at = int(self.rolloverAt) - 1
+        if stamp_at > now or stamp_at < 0:
+            stamp_at = now
+        time_tuple = time.gmtime(stamp_at) if self.utc else time.localtime(stamp_at)
+        return time.strftime(self.suffix, time_tuple)
 
-        if self.encoding:
-            self.stream = codecs.open(self.baseFilename, 'w', self.encoding)
-        else:
-            self.stream = open(self.baseFilename, 'w')
+    def _name_free(self, path: str) -> bool:
+        return (
+            not os.path.lexists(path)
+            and not os.path.lexists(path + ".gz")
+            and not os.path.lexists(path + ".gz.partial")
+        )
 
-        self.rolloverAt = self.computeRollover(now)
+    def _unique_rotated_path(self, now: int) -> str:
+        candidate = f"{self.baseFilename}.{self._period_label(now)}"
+        if self._name_free(candidate):
+            return candidate
+        try:
+            stamp_at = os.path.getmtime(self.baseFilename)
+        except OSError:
+            stamp_at = now
+        time_tuple = time.gmtime(stamp_at) if self.utc else time.localtime(stamp_at)
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S", time_tuple)
+        candidate = f"{self.baseFilename}.{stamp}"
+        n = 2
+        while not self._name_free(candidate):
+            candidate = f"{self.baseFilename}.{stamp}-{n}"
+            n += 1
+            if n > 10000:
+                raise OSError(f"нет свободного имени для ротации {self.baseFilename}")
+        return candidate
 
-        if self.archive_type == "rar":
-            if os.path.exists(dfn + ".rar"):
-                os.remove(dfn + ".rar")
-            import patoolib
-            patoolib.create_archive(dfn + ".rar", [dfn], program='rar', verbosity=-1)
-        else:
-            if os.path.exists(dfn + ".zip"):
-                os.remove(dfn + ".zip")
-            file = zipfile.ZipFile(dfn + ".zip", "w")
-            file.write(dfn, os.path.basename(dfn), zipfile.ZIP_DEFLATED)
-            file.close()
+    def _archive_pending_rotations(self):
+        directory, base = os.path.split(self.baseFilename)
+        directory = directory or "."
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return
+        prefix = base + "."
+        for name in sorted(names):
+            if not name.startswith(prefix):
+                continue
+            if not _ROTATED_SUFFIX.match(name[len(prefix):]):
+                continue
+            path = os.path.join(directory, name)
+            if not os.path.isfile(path):
+                continue
+            archived = self._gzip_and_release(path)
+            if archived:
+                self._emit_archived(path, archived)
 
-        os.remove(dfn)
+    def _gzip_and_release(self, src: str) -> str | None:
+        """Пишет gzip рядом с txt. txt удаляется только когда архив целиком читается. Существующий gz не трогает."""
+        if not os.path.isfile(src) or os.path.getsize(src) == 0:
+            return None
+        dest = self._gz_target(src)
+        if not dest:
+            print(f"log archive left in place, gzip name busy: {src}", flush=True)
+            return None
+        # Целый gz не перезаписываем. Пишем только в ещё не существующий файл.
+        if not os.path.lexists(dest):
+            self._write_gzip(src, dest)
+        if not _gzip_intact(dest):
+            print(f"log archive is not readable, source kept: {src}", flush=True)
+            return None
+        try:
+            os.remove(src)
+        except OSError:
+            traceback.print_exc()
+        return dest
+
+    def _gz_target(self, src: str) -> str | None:
+        """Куда класть gzip: существующий целый архив или ещё не занятое имя. Битый gz не затирается."""
+        dest = src + ".gz"
+        if not os.path.lexists(dest) or _gzip_intact(dest):
+            return dest
+        for n in range(2, 1000):
+            alt = f"{src}-{n}.gz"
+            if not os.path.lexists(alt) or _gzip_intact(alt):
+                return alt
+        return None
+
+    def _write_gzip(self, src: str, dest: str):
+        partial = dest + ".partial"
+        # Недописанный хвост прошлого запуска — не архив, его можно убрать, чтобы начать заново.
+        if os.path.lexists(partial):
+            os.remove(partial)
+        fd = os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        try:
+            with os.fdopen(fd, "wb") as raw, open(src, "rb") as inp:
+                with gzip.GzipFile(
+                    filename=os.path.basename(src),
+                    mode="wb",
+                    fileobj=raw,
+                    mtime=int(os.path.getmtime(src)),
+                ) as out:
+                    shutil.copyfileobj(inp, out, length=1024 * 1024)
+                raw.flush()
+                os.fsync(raw.fileno())
+            if not _gzip_intact(partial):
+                raise OSError(f"gzip check failed: {partial}")
+            os.replace(partial, dest)
+        except Exception:
+            try:
+                os.remove(partial)
+            except OSError:
+                pass
+            raise
+
+    def _emit_archived(self, source: str, archive: str):
+        base = os.path.basename(self.baseFilename)
+        label = os.path.basename(source)[len(base) + 1:]
+        event = LogFileArchived(logger=self.name, source=source, archive=archive, label=label)
+        try:
+            event_bus.emit(EVENT_LOG_FILE_ARCHIVED, event)
+        except Exception:
+            traceback.print_exc()
 
 
 def _adapt_body(body, content_type):
@@ -477,7 +636,7 @@ class LoggerServiceImpl(LoggerService):
 
     def get_file_logger(self, name: str, encoding: str = "utf-8",
                         formatter=None, max_line_len: int = 3000) -> Logger:
-        """JSON-логгер в ``logs/{name}-{app}.txt`` с ротацией (when/interval/backup_count из config)."""
+        """JSON-логгер в ``logs/{name}-{app}.txt``. Каждую полночь файл уходит в ``.gz``, архивы не удаляются."""
         r = logging.getLogger(name)
         if hasattr(r, "inited"):
             return r
@@ -486,17 +645,11 @@ class LoggerServiceImpl(LoggerService):
         props = ioc.context.properties
         r.setLevel(props.get(logger_settings_prefix + ".level", logging.INFO))
         log_handler = TimedCompressedRotatingFileHandler(
-            archive_type=props.get(logger_settings_prefix + ".archive_type", "zip"),
             log_compressor=self.log_compressor,
             name=name,
-            # старое значение оставлено по умолчанию, чтобы ничего не сломать.
-            # оно работает с when = m, тогда interval = 19 часов.
-            # с when по умолчанию (midnight) interval = 1140 дней, больше 3 лет.
-            interval=int(props.get(logger_settings_prefix + ".interval", 1440 - (5 * 60))),
             encoding=encoding,
             filename=f"{os.path.join(self.config_service.dir('logs'), name)}-{self.config_service.app_name()}.txt",
-            when=props.get(logger_settings_prefix + ".when", "midnight"),
-            backup_count=int(props.get(logger_settings_prefix + ".backup_count", 365)))
+        )
 
         if not formatter:
             formatter = SimpleJsonFormatter("%(t)s %(msg)s", trim_values_len=max_line_len)
