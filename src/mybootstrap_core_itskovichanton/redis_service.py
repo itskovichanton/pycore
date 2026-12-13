@@ -80,6 +80,29 @@ class RedisService:
         """Возвращает общий клиент Redis (db=0)."""
         return Redis(host=self.config.host, port=self.config.port, db=0, password=self.config.password)
 
+    def clear(self) -> int:
+        """Удаляет ключи текущего приложения и возвращает их число.
+
+        Стираются префиксы ``{app_name}:`` (map, rate limit) и ``{app.name}.``
+        (очереди). Ключи других приложений в этой базе Redis остаются.
+        """
+        config = self.config_service.get_config()
+        prefixes = (f"{self.config_service.app_name()}:", f"{config.app.name}.")
+        client = self.get()
+        removed = 0
+        batch: list = []
+        for raw in client.scan_iter(count=200):
+            key = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            if not key.startswith(prefixes):
+                continue
+            batch.append(raw)
+            if len(batch) >= 200:
+                removed += int(client.delete(*batch))
+                batch.clear()
+        if batch:
+            removed += int(client.delete(*batch))
+        return removed
+
     def make_map(
         self,
         value_class: Type[T],

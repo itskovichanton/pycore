@@ -1,4 +1,5 @@
 import logging
+import threading
 import time
 from pathlib import Path
 
@@ -36,8 +37,9 @@ def _listen():
 
 
 def _stop(handler, logger):
-    event_bus.remove_event("on_archived", EVENT_LOG_FILE_ARCHIVED)
+    handler.wait_compressed()
     handler.close()
+    event_bus.remove_event("on_archived", EVENT_LOG_FILE_ARCHIVED)
     logger.handlers.clear()
 
 
@@ -135,3 +137,43 @@ def test_leftover_rotation_is_archived_on_next_start_without_touching_live_log(t
     text = path.read_text(encoding="utf-8")
     assert "live" in text and "still-live" in text
     assert [event.label for event in seen] == ["2026-12-05"]
+
+
+def test_emit_returns_while_gzip_is_still_running(tmp_path: Path):
+    path = tmp_path / "svc.txt"
+    path.write_text("live\n", encoding="utf-8")
+    leftover = tmp_path / "svc.txt.2026-12-05"
+    leftover.write_text("orphaned\n", encoding="utf-8")
+    logger, handler = _handler(path, "rollover-async")
+    release = threading.Event()
+    original = TimedCompressedRotatingFileHandler._write_gzip
+
+    def slow(self, src, dest):
+        release.wait(5)
+        original(self, src, dest)
+
+    TimedCompressedRotatingFileHandler._write_gzip = slow
+    logged = threading.Event()
+
+    def write():
+        logger.info("still-live")
+        logged.set()
+
+    worker = threading.Thread(target=write)
+    worker.start()
+    try:
+        assert logged.wait(0.5)
+        assert leftover.exists()
+        started = time.perf_counter()
+        handler.close()
+        assert time.perf_counter() - started < 0.5
+        release.set()
+    finally:
+        release.set()
+        worker.join(5)
+        TimedCompressedRotatingFileHandler._write_gzip = original
+        handler.wait_compressed()
+        handler.close()
+        logger.handlers.clear()
+
+    assert not leftover.exists()

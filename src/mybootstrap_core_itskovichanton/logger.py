@@ -4,6 +4,7 @@
 
 ``LoggerService`` — bean; глобальный ``logger_service`` заполняется из ``di.injector()``.
 """
+import fcntl
 import functools
 import gzip
 import logging
@@ -30,6 +31,7 @@ from src.mybootstrap_ioc_itskovichanton.config import ConfigService
 from src.mybootstrap_ioc_itskovichanton.ioc import bean
 from urllib3 import Retry
 
+import queue
 from src.mybootstrap_core_itskovichanton import alerts
 from src.mybootstrap_core_itskovichanton.alerts import Alert
 from src.mybootstrap_core_itskovichanton.events import event_bus
@@ -212,24 +214,53 @@ class LogFileArchived:
     label: str
 
 
-def _gzip_intact(path: str) -> bool:
-    """Файл читается как gzip до конца (CRC). Пустой и битый — нет."""
+def _gzip_magic(path: str) -> bool:
+    """Непустой файл с заголовком gzip. Содержимое целиком не читается."""
     try:
-        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        if not os.path.isfile(path) or os.path.getsize(path) < 2:
             return False
-        with gzip.open(path, "rb") as handle:
-            while handle.read(1024 * 1024):
-                pass
-        return True
-    except Exception:
+        with open(path, "rb") as handle:
+            return handle.read(2) == b"\x1f\x8b"
+    except OSError:
         return False
 
 
+# Один поток на процесс: упаковка по одному файлу, старт и запись лога его не ждут.
+_compress_queue: queue.Queue = queue.Queue()
+_compress_thread: threading.Thread | None = None
+_compress_guard = threading.Lock()
+
+
+def _ensure_compress_thread() -> None:
+    global _compress_thread
+    with _compress_guard:
+        if _compress_thread is not None and _compress_thread.is_alive():
+            return
+        _compress_thread = threading.Thread(target=_compress_worker, name="log-gzip", daemon=True)
+        _compress_thread.start()
+
+
+def _compress_worker() -> None:
+    while True:
+        handler, src = _compress_queue.get()
+        try:
+            archived = handler._gzip_and_release(src)
+            if archived:
+                handler._emit_archived(src, archived)
+        except Exception:
+            traceback.print_exc()
+        finally:
+            handler._finish_compress()
+            _compress_queue.task_done()
+
+
 class TimedCompressedRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
-    """Ротация в локальную полночь: txt переименовывается, пакуется в gzip, удаляется только после целого архива.
+    """Ротация в локальную полночь: txt переименовывается сразу, gzip пишет фоновый поток.
 
     Уже лежащие ``.gz`` не удаляются и не перезаписываются. ``when`` / ``interval`` / ``backup_count`` /
     ``archive_type`` в аргументах игнорируются — старые вызовы их ещё передают.
+    Ни запись лога, ни ``close`` не ждут gzip: на большом файле остановка процесса
+    иначе стоит, пока архив не допишется. Недожатый txt дожимает следующий запуск.
     """
 
     def __init__(self, filename, when='midnight', interval=1, backup_count=0, encoding=None, delay=False, utc=False,
@@ -241,19 +272,32 @@ class TimedCompressedRotatingFileHandler(logging.handlers.TimedRotatingFileHandl
         self.log_compressor = log_compressor
         self.name = name
         self._recovered = False
+        self._compress_pending = 0
+        self._compress_lock = threading.Lock()
+        self._compress_idle = threading.Event()
+        self._compress_idle.set()
 
     def emit(self, record):
-        # Недокатанные ротации прошлого запуска — на первой записи, не на полуночи.
+        # Недокатанные ротации прошлого запуска ставятся в очередь, а не жмутся здесь.
         if not self._recovered:
             self._recovered = True
             self.acquire()
             try:
-                self._archive_pending_rotations()
+                self._enqueue_pending_rotations()
             except Exception:
                 traceback.print_exc()
             finally:
                 self.release()
         super().emit(record)
+
+    def wait_compressed(self) -> None:
+        """Дождаться упаковки файлов этого хендлера. Shutdown этого не делает."""
+        self._compress_idle.wait()
+
+    def close(self):
+        # logging.shutdown вызывает close на главном потоке. Ждать gzip здесь
+        # нельзя: огромный файл держит остановку воркера до конца архива.
+        super().close()
 
     def doRollover(self):
         now = int(time.time())
@@ -262,13 +306,11 @@ class TimedCompressedRotatingFileHandler(logging.handlers.TimedRotatingFileHandl
             self.stream = None
 
         try:
-            self._archive_pending_rotations()
+            self._enqueue_pending_rotations()
             if os.path.isfile(self.baseFilename) and os.path.getsize(self.baseFilename) > 0:
                 rotated = self._unique_rotated_path(now)
                 os.rename(self.baseFilename, rotated)
-                archived = self._gzip_and_release(rotated)
-                if archived:
-                    self._emit_archived(rotated, archived)
+                self._enqueue_compress(rotated)
         except Exception:
             # Живой файл уже мог быть переименован. Его не удаляем: дожмёт следующий запуск.
             traceback.print_exc()
@@ -298,9 +340,9 @@ class TimedCompressedRotatingFileHandler(logging.handlers.TimedRotatingFileHandl
 
     def _name_free(self, path: str) -> bool:
         return (
-            not os.path.lexists(path)
-            and not os.path.lexists(path + ".gz")
-            and not os.path.lexists(path + ".gz.partial")
+                not os.path.lexists(path)
+                and not os.path.lexists(path + ".gz")
+                and not os.path.lexists(path + ".gz.partial")
         )
 
     def _unique_rotated_path(self, now: int) -> str:
@@ -322,7 +364,21 @@ class TimedCompressedRotatingFileHandler(logging.handlers.TimedRotatingFileHandl
                 raise OSError(f"нет свободного имени для ротации {self.baseFilename}")
         return candidate
 
-    def _archive_pending_rotations(self):
+    def _enqueue_compress(self, path: str) -> None:
+        with self._compress_lock:
+            self._compress_pending += 1
+            self._compress_idle.clear()
+        _ensure_compress_thread()
+        _compress_queue.put((self, path))
+
+    def _finish_compress(self) -> None:
+        with self._compress_lock:
+            self._compress_pending -= 1
+            if self._compress_pending <= 0:
+                self._compress_pending = 0
+                self._compress_idle.set()
+
+    def _enqueue_pending_rotations(self):
         directory, base = os.path.split(self.baseFilename)
         directory = directory or "."
         try:
@@ -336,69 +392,99 @@ class TimedCompressedRotatingFileHandler(logging.handlers.TimedRotatingFileHandl
             if not _ROTATED_SUFFIX.match(name[len(prefix):]):
                 continue
             path = os.path.join(directory, name)
-            if not os.path.isfile(path):
-                continue
-            archived = self._gzip_and_release(path)
-            if archived:
-                self._emit_archived(path, archived)
+            if os.path.isfile(path) and not os.path.lexists(path + ".gz.lock"):
+                self._enqueue_compress(path)
 
-    def _gzip_and_release(self, src: str) -> str | None:
-        """Пишет gzip рядом с txt. txt удаляется только когда архив целиком читается. Существующий gz не трогает."""
-        if not os.path.isfile(src) or os.path.getsize(src) == 0:
-            return None
-        dest = self._gz_target(src)
-        if not dest:
-            print(f"log archive left in place, gzip name busy: {src}", flush=True)
-            return None
-        # Целый gz не перезаписываем. Пишем только в ещё не существующий файл.
-        if not os.path.lexists(dest):
-            self._write_gzip(src, dest)
-        if not _gzip_intact(dest):
-            print(f"log archive is not readable, source kept: {src}", flush=True)
+    def _try_lock(self, src: str):
+        """Эксклюзивный неблокирующий замок. None — файл уже жмёт другой процесс."""
+        try:
+            fd = os.open(src + ".gz.lock", os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError:
             return None
         try:
-            os.remove(src)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
         except OSError:
-            traceback.print_exc()
-        return dest
+            os.close(fd)
+            return None
+        return fd
+
+    def _gzip_and_release(self, src: str) -> str | None:
+        """Пишет gzip рядом с txt. txt удаляется после replace архива. Чужой .gz не трогает."""
+        if not os.path.isfile(src) or os.path.getsize(src) == 0:
+            return None
+        lock_fd = self._try_lock(src)
+        if lock_fd is None:
+            return None
+        try:
+            dest = self._gz_target(src)
+            if not dest:
+                print(f"log archive left in place, gzip name busy: {src}", flush=True)
+                return None
+            if not os.path.lexists(dest):
+                self._write_gzip(src, dest)
+            elif not _gzip_magic(dest):
+                print(f"log archive is not readable, source kept: {src}", flush=True)
+                return None
+            try:
+                os.remove(src)
+            except OSError:
+                traceback.print_exc()
+            return dest
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+            try:
+                os.remove(src + ".gz.lock")
+            except OSError:
+                pass
 
     def _gz_target(self, src: str) -> str | None:
-        """Куда класть gzip: существующий целый архив или ещё не занятое имя. Битый gz не затирается."""
+        """Куда класть gzip: ещё не занятое имя или уже лежащий архив. Битый gz не затирается."""
         dest = src + ".gz"
-        if not os.path.lexists(dest) or _gzip_intact(dest):
+        if not os.path.lexists(dest) or _gzip_magic(dest):
             return dest
         for n in range(2, 1000):
             alt = f"{src}-{n}.gz"
-            if not os.path.lexists(alt) or _gzip_intact(alt):
+            if not os.path.lexists(alt) or _gzip_magic(alt):
                 return alt
         return None
 
     def _write_gzip(self, src: str, dest: str):
         partial = dest + ".partial"
-        # Недописанный хвост прошлого запуска — не архив, его можно убрать, чтобы начать заново.
-        if os.path.lexists(partial):
-            os.remove(partial)
-        fd = os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        fd = self._open_partial(partial)
         try:
             with os.fdopen(fd, "wb") as raw, open(src, "rb") as inp:
                 with gzip.GzipFile(
-                    filename=os.path.basename(src),
-                    mode="wb",
-                    fileobj=raw,
-                    mtime=int(os.path.getmtime(src)),
+                        filename=os.path.basename(src),
+                        mode="wb",
+                        fileobj=raw,
+                        mtime=int(os.path.getmtime(src)),
+                        compresslevel=1,
                 ) as out:
                     shutil.copyfileobj(inp, out, length=1024 * 1024)
                 raw.flush()
-                os.fsync(raw.fileno())
-            if not _gzip_intact(partial):
-                raise OSError(f"gzip check failed: {partial}")
             os.replace(partial, dest)
         except Exception:
+            # Замок наш, значит .partial создали мы. Чужой хвост не удаляем: до него O_EXCL не доходит.
             try:
                 os.remove(partial)
             except OSError:
                 pass
             raise
+
+    def _open_partial(self, partial: str) -> int:
+        """Свой хвост прошлого запуска можно убрать: замок уже у этого процесса."""
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        try:
+            return os.open(partial, flags, 0o644)
+        except FileExistsError:
+            os.remove(partial)
+            return os.open(partial, flags, 0o644)
 
     def _emit_archived(self, source: str, archive: str):
         base = os.path.basename(self.baseFilename)

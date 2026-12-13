@@ -664,6 +664,21 @@ def clear_dict_with_key_prefix(d: dict, key_prefix=None):
         del d[k]
 
 
+def _singleton_expired(stored, ttl) -> bool:
+    """True, когда записи больше ttl секунд. ttl<=0 и None не протухают.
+
+    ``time`` в этом модуле — datetime.time (импорт ниже затирает модуль time),
+    поэтому метка хранится через tm.monotonic, а не через time().
+    """
+    if not ttl or ttl <= 0:
+        return False
+    try:
+        age = tm.monotonic() - stored
+    except TypeError:
+        return True
+    return age > ttl
+
+
 @omittable_parentheses()
 def singleton(ttl=None):
     def decorator(func):
@@ -680,16 +695,13 @@ def singleton(ttl=None):
 
             key = tuple(calc_hash(k) for k in key + (get_method_name(func),))
 
-            if key in cache_timestamps:
-                if ttl is not None and 0 < ttl < ((
-                        datetime.combine(datetime.now(), time()) - datetime.combine(datetime.now(),
-                                                                                    cache_timestamps[key])).seconds):
-                    del singleton_cache[key]
-                    del cache_timestamps[key]
+            if key in cache_timestamps and _singleton_expired(cache_timestamps[key], ttl):
+                del singleton_cache[key]
+                del cache_timestamps[key]
 
             if key not in singleton_cache:
                 singleton_cache[key] = await func(*args, **kwargs)
-                cache_timestamps[key] = time()
+                cache_timestamps[key] = tm.monotonic()
 
             return singleton_cache[key]
 
@@ -703,16 +715,13 @@ def singleton(ttl=None):
 
             key = tuple(calc_hash(k) for k in key + (get_method_name(func),))
 
-            if key in cache_timestamps:
-                if ttl is not None and 0 < ttl < (
-                        datetime.combine(datetime.now(), time()) - datetime.combine(datetime.now(),
-                                                                                    cache_timestamps[key])).seconds:
-                    del singleton_cache[key]
-                    del cache_timestamps[key]
+            if key in cache_timestamps and _singleton_expired(cache_timestamps[key], ttl):
+                del singleton_cache[key]
+                del cache_timestamps[key]
 
             if key not in singleton_cache:
                 singleton_cache[key] = func(*args, **kwargs)
-                cache_timestamps[key] = time()
+                cache_timestamps[key] = tm.monotonic()
 
             return singleton_cache[key]
 
