@@ -57,8 +57,8 @@ def test_midnight_rollover_gzips_with_real_date_and_keeps_old_archives(tmp_path:
         _stop(handler, logger)
 
     assert path.read_text(encoding="utf-8").rstrip().endswith("today")
-    assert not (tmp_path / "svc.txt.2026-12-06").exists()
-    archived = tmp_path / "svc.txt.2026-12-06.gz"
+    assert not (tmp_path / "svc.txt.2026-12-06_23").exists()
+    archived = tmp_path / "svc.txt.2026-12-06_23.gz"
     assert archived.is_file()
     assert archived.read_bytes()[:2] == b"\x1f\x8b"
     import gzip
@@ -66,7 +66,7 @@ def test_midnight_rollover_gzips_with_real_date_and_keeps_old_archives(tmp_path:
     assert old.read_bytes() == b"do-not-touch"
     assert len(seen) == 1
     assert seen[0].archive == str(archived)
-    assert seen[0].label == "2026-12-06"
+    assert seen[0].label == "2026-12-06_23"
     assert seen[0].logger == "rollover-keep-archives"
     assert list(tmp_path.glob("*.gz")) == [old, archived] or set(tmp_path.glob("*.gz")) == {old, archived}
 
@@ -74,7 +74,7 @@ def test_midnight_rollover_gzips_with_real_date_and_keeps_old_archives(tmp_path:
 def test_existing_gz_for_that_day_is_not_overwritten(tmp_path: Path):
     path = tmp_path / "svc.txt"
     path.write_text("fresh\n", encoding="utf-8")
-    occupied = tmp_path / "svc.txt.2026-12-06.gz"
+    occupied = tmp_path / "svc.txt.2026-12-06_23.gz"
     occupied.write_bytes(b"not-a-gzip-keep-me")
     logger, handler = _handler(path, "rollover-no-overwrite")
     handler.rolloverAt = _midnight(2026, 12, 7)
@@ -112,7 +112,7 @@ def test_txt_stays_when_gzip_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         _stop(handler, logger)
 
     assert seen == []
-    rotated = tmp_path / "svc.txt.2026-12-06"
+    rotated = tmp_path / "svc.txt.2026-12-06_23"
     assert rotated.read_text(encoding="utf-8") == "keep-me\n"
     assert path.read_text(encoding="utf-8").rstrip().endswith("today")
     assert list(tmp_path.glob("*.gz")) == []

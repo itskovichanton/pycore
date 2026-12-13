@@ -18,7 +18,7 @@ import traceback
 import uuid
 from collections import deque, defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from logging import Logger
 from typing import Protocol
 
@@ -200,8 +200,9 @@ class LogCompressor(Protocol):
 # Шина вызывается под замком логгера — из обработчика нельзя писать в тот же лог.
 EVENT_LOG_FILE_ARCHIVED = "log-file-archived"
 
-# Имя ротированного txt после базового файла: дата закрытых суток и, если имя занято, время.
-_ROTATED_SUFFIX = re.compile(r"^\d{4}-\d{2}-\d{2}(_\d{2}-\d{2}-\d{2}(-\d+)?)?$")
+# Имя ротированного txt после базового файла: дата, час границы (раз в 2 ч)
+# и, если имя занято, время с секундами.
+_ROTATED_SUFFIX = re.compile(r"^\d{4}-\d{2}-\d{2}(_\d{2}(-\d{2}-\d{2})?(-\d+)?)?$")
 
 
 @dataclass(frozen=True)
@@ -255,7 +256,7 @@ def _compress_worker() -> None:
 
 
 class TimedCompressedRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
-    """Ротация в локальную полночь: txt переименовывается сразу, gzip пишет фоновый поток.
+    """Ротация каждые 2 часа по локальным границам (00, 02, …): txt переименовывается сразу, gzip пишет фон.
 
     Уже лежащие ``.gz`` не удаляются и не перезаписываются. ``when`` / ``interval`` / ``backup_count`` /
     ``archive_type`` в аргументах игнорируются — старые вызовы их ещё передают.
@@ -263,10 +264,10 @@ class TimedCompressedRotatingFileHandler(logging.handlers.TimedRotatingFileHandl
     иначе стоит, пока архив не допишется. Недожатый txt дожимает следующий запуск.
     """
 
-    def __init__(self, filename, when='midnight', interval=1, backup_count=0, encoding=None, delay=False, utc=False,
+    def __init__(self, filename, when='H', interval=2, backup_count=0, encoding=None, delay=False, utc=False,
                  at_time=None, errors=None, log_compressor: LogCompressor = None, name=None, archive_type="gz"):
         super().__init__(
-            filename, when='midnight', interval=1, backupCount=0,
+            filename, when='H', interval=2, backupCount=0,
             encoding=encoding, delay=delay, utc=utc, atTime=at_time, errors=errors,
         )
         self.log_compressor = log_compressor
@@ -329,6 +330,18 @@ class TimedCompressedRotatingFileHandler(logging.handlers.TimedRotatingFileHandl
             if dst_now != dst_at:
                 new_rollover_at += -3600 if not dst_now else 3600
         self.rolloverAt = new_rollover_at
+
+    def computeRollover(self, currentTime: int) -> int:
+        """Ближайшая локальная граница ``interval`` часов, строго после currentTime."""
+        if self.when != "H":
+            return super().computeRollover(currentTime)
+        step = max(1, int(self.interval // 3600))
+        current = datetime.fromtimestamp(currentTime)
+        slot = (current.hour // step) * step
+        boundary = current.replace(hour=slot, minute=0, second=0, microsecond=0) + timedelta(hours=step)
+        if boundary.timestamp() <= currentTime:
+            boundary += timedelta(hours=step)
+        return int(boundary.timestamp())
 
     def _period_label(self, now: int) -> str:
         """Локальная дата суток, которые только что закрылись, а не «сейчас» и не interval назад."""
@@ -722,7 +735,7 @@ class LoggerServiceImpl(LoggerService):
 
     def get_file_logger(self, name: str, encoding: str = "utf-8",
                         formatter=None, max_line_len: int = 3000) -> Logger:
-        """JSON-логгер в ``logs/{name}-{app}.txt``. Каждую полночь файл уходит в ``.gz``, архивы не удаляются."""
+        """JSON-логгер в ``logs/{name}-{app}.txt``. Каждые 2 часа файл уходит в ``.gz``, архивы не удаляются."""
         r = logging.getLogger(name)
         if hasattr(r, "inited"):
             return r
