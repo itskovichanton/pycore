@@ -40,6 +40,7 @@ from urllib.parse import urlparse, urlencode, urlunparse
 
 import psutil
 import requests
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 import schedule
 from benedict import benedict
 from dacite import from_dict
@@ -855,6 +856,28 @@ def hashed(cls):
 
 def is_network_connection_failed(ex: BaseException) -> bool:
     return isinstance(ex, (ConnectionError, URLError, TimeoutError))
+
+
+def is_connect_timeout(error: BaseException) -> bool:
+    """Таймаут установки соединения, в том числе обёрнутый в CoreException или TransportError."""
+    seen = set()
+    stack = [error]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, (requests.exceptions.ConnectTimeout, ConnectTimeoutError, NewConnectionError)):
+            return True
+        text = f"{type(current).__name__}: {current}".lower()
+        if "connecttimeouterror" in text or "newconnectionerror" in text:
+            return True
+        if "connection to" in text and "timed out" in text:
+            return True
+        stack.append(getattr(current, "__cause__", None))
+        stack.append(getattr(current, "__context__", None))
+        stack.append(getattr(current, "cause", None))
+    return False
 
 
 def get_systemd_service_name(process=None):
