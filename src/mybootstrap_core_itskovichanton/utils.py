@@ -641,6 +641,7 @@ def catch(_func=None, *, exception=None, handler=None, silent=False):
 
 singleton_cache = {}
 cache_timestamps = {}
+_SINGLETON_MISSING = object()
 
 
 def clear_singleton_cache(key_prefix):
@@ -696,15 +697,18 @@ def singleton(ttl=None):
 
             key = tuple(calc_hash(k) for k in key + (get_method_name(func),))
 
-            if key in cache_timestamps and _singleton_expired(cache_timestamps[key], ttl):
-                del singleton_cache[key]
-                del cache_timestamps[key]
+            stored = cache_timestamps.get(key)
+            if stored is not None and _singleton_expired(stored, ttl):
+                singleton_cache.pop(key, None)
+                cache_timestamps.pop(key, None)
 
-            if key not in singleton_cache:
-                singleton_cache[key] = await func(*args, **kwargs)
+            cached = singleton_cache.get(key, _SINGLETON_MISSING)
+            if cached is _SINGLETON_MISSING:
+                cached = await func(*args, **kwargs)
+                singleton_cache[key] = cached
                 cache_timestamps[key] = tm.monotonic()
 
-            return singleton_cache[key]
+            return cached
 
         @functools.wraps(func)
         def sync_wrapper(*args, **kwargs):
@@ -716,15 +720,18 @@ def singleton(ttl=None):
 
             key = tuple(calc_hash(k) for k in key + (get_method_name(func),))
 
-            if key in cache_timestamps and _singleton_expired(cache_timestamps[key], ttl):
-                del singleton_cache[key]
-                del cache_timestamps[key]
+            stored = cache_timestamps.get(key)
+            if stored is not None and _singleton_expired(stored, ttl):
+                singleton_cache.pop(key, None)
+                cache_timestamps.pop(key, None)
 
-            if key not in singleton_cache:
-                singleton_cache[key] = func(*args, **kwargs)
+            cached = singleton_cache.get(key, _SINGLETON_MISSING)
+            if cached is _SINGLETON_MISSING:
+                cached = func(*args, **kwargs)
+                singleton_cache[key] = cached
                 cache_timestamps[key] = tm.monotonic()
 
-            return singleton_cache[key]
+            return cached
 
         return async_wrapper if is_async else sync_wrapper
 
