@@ -4,6 +4,7 @@ from src.mybootstrap_core_itskovichanton.curl.builder import CurlBuilder
 from src.mybootstrap_core_itskovichanton.logger import LoggerService
 from src.mybootstrap_core_itskovichanton.shell import ShellService
 from src.mybootstrap_core_itskovichanton.ssh import SSHConfig, DownloadFileArgs
+from src.mybootstrap_core_itskovichanton.structures import CaseInsensitiveDict
 from src.mybootstrap_core_itskovichanton.utils import with_empty_method
 from src.mybootstrap_ioc_itskovichanton.ioc import bean
 from src.mybootstrap_mvc_itskovichanton.exceptions import CoreException
@@ -44,7 +45,7 @@ echo "$response_error"
 @with_empty_method
 @dataclass
 class Response:
-    headers: dict
+    headers: CaseInsensitiveDict
     body: str
     code: str
     downloaded_file: DownloadFileArgs = None
@@ -60,7 +61,7 @@ def _parse_response(output: str) -> Response:
 
         lines = headers_part.split('\n')
         response_code = lines[0]  # Первая строка - код ответа
-        headers = {}
+        headers = CaseInsensitiveDict()
 
         for line in lines[1:]:
             # Пытаемся разделить строку по первому ': ' для получения пары ключ-значение

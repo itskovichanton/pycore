@@ -76,10 +76,8 @@ def retry(*dargs, **dkw):
     # support both @retry and @retry() as valid syntax
 
     def get_retrier(f, obtainer):
-        use_cache = False
-        if dkw.get("cache"):
-            dkw.pop("cache")
-            use_cache = True
+        # cache нельзя вынимать из dkw: декоратор живёт дольше одного вызова.
+        use_cache = bool(dkw.get("cache"))
 
         if use_cache:
             rtr = _retryings_cache.get(f)
@@ -107,7 +105,8 @@ def retry(*dargs, **dkw):
             @six.wraps(f)
             def wrapped_f(*args, **kw):
                 def obtain():
-                    return Retrying(*dargs, **dkw)
+                    kwargs = {k: v for k, v in dkw.items() if k != "cache"}
+                    return Retrying(*dargs, **kwargs)
 
                 return get_retrier(f, obtain).call(f, *args, **kw)
 
